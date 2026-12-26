@@ -12,7 +12,7 @@ HyPaper is a stateful backend with three main subsystems that communicate throug
 │                   HyperLiquid                       │
 │              (real market data)                      │
 └──────────────────┬──────────────────────────────────┘
-                   │ WebSocket (allMids, activeAssetCtx)
+                   │ WebSocket (allMids, pac)
                    ▼
 ┌─────────────────────────────────────────────────────┐
 │                    Worker                            │
@@ -47,9 +47,9 @@ HyPaper is a stateful backend with three main subsystems that communicate throug
 ### Price updates
 
 1. Worker connects to HyperLiquid's WebSocket
-2. `PriceUpdater` parses incoming `allMids` and `activeAssetCtx` messages
-3. Mid prices written to `market:mids` Redis hash
-4. `EventBus.emit('mids')` triggers order matching and WebSocket broadcast
+2. `PriceUpdater` parses incoming `allMids` and `pac` (perp asset context) messages
+3. Mid prices written to `market:mids`; funding rates and mark prices to `market:ctx:{coin}`
+4. Each `allMids` update emits `mids` on the `EventBus`, which triggers order matching and WebSocket broadcast
 
 ### Order lifecycle
 

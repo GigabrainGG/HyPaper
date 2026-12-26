@@ -1,18 +1,35 @@
 import { EventEmitter } from 'node:events';
+import { inflateRawSync } from 'node:zlib';
 import { redis } from '../store/redis.js';
 import { KEYS } from '../store/keys.js';
 import { logger } from '../utils/logger.js';
-import type { HlAllMids, HlActiveAssetCtx, HlL2Book } from '../types/hl.js';
+import type { HlAllMids, HlL2Book, HlPerpAssetCtxs } from '../types/hl.js';
 
 export type PriceUpdateCallback = () => void;
+
+const CTX_FIELDS = [
+  'markPx',
+  'midPx',
+  'oraclePx',
+  'funding',
+  'openInterest',
+  'prevDayPx',
+  'dayNtlVlm',
+] as const;
 
 export class PriceUpdater {
   private onUpdate: PriceUpdateCallback;
   private eventBus: EventEmitter;
+  private universe: string[] = [];
 
   constructor(onUpdate: PriceUpdateCallback, eventBus: EventEmitter) {
     this.onUpdate = onUpdate;
     this.eventBus = eventBus;
+  }
+
+  /** Coin names in HL universe order. `pac` identifies assets by position only. */
+  setUniverse(coins: string[]): void {
+    this.universe = coins;
   }
 
   async handleMessage(channel: string, data: unknown): Promise<void> {
@@ -20,8 +37,8 @@ export class PriceUpdater {
       case 'allMids':
         await this.handleAllMids(data as HlAllMids);
         break;
-      case 'activeAssetCtx':
-        await this.handleActiveAssetCtx(data as HlActiveAssetCtx);
+      case 'pac':
+        await this.handlePerpAssetCtxs(data as string);
         break;
       case 'l2Book':
         await this.handleL2Book(data as HlL2Book);
@@ -48,32 +65,32 @@ export class PriceUpdater {
     this.onUpdate();
   }
 
-  private async handleActiveAssetCtx(data: HlActiveAssetCtx): Promise<void> {
-    if (!data.coin || !data.ctx) return;
+  /**
+   * `pac` is base64 + raw DEFLATE JSON: a full snapshot on subscribe, then only
+   * the fields that changed. Mids are left to `allMids`, which drives matching.
+   */
+  private async handlePerpAssetCtxs(data: string): Promise<void> {
+    try {
+      const dexes = JSON.parse(
+        inflateRawSync(Buffer.from(data, 'base64')).toString('utf8'),
+      ) as HlPerpAssetCtxs;
+      const ctxs = dexes.find(([dex]) => dex === '')?.[1] ?? [];
 
-    const ctx = data.ctx;
-    const pipeline = redis.pipeline();
-    pipeline.hset(KEYS.MARKET_CTX(data.coin),
-      'markPx', ctx.markPx ?? '',
-      'midPx', ctx.midPx ?? '',
-      'oraclePx', ctx.oraclePx ?? '',
-      'funding', ctx.funding ?? '',
-      'openInterest', ctx.openInterest ?? '',
-      'prevDayPx', ctx.prevDayPx ?? '',
-      'dayNtlVlm', ctx.dayNtlVlm ?? '',
-      'premium', ctx.premium ?? '',
-    );
+      const pipeline = redis.pipeline();
+      ctxs.forEach((ctx, i) => {
+        const coin = this.universe[i];
+        if (!coin) return; // listed after startup
 
-    const livePx = ctx.midPx ?? ctx.markPx;
-    if (livePx) {
-      pipeline.hset(KEYS.MARKET_MIDS, data.coin, livePx);
-    }
-
-    await pipeline.exec();
-
-    if (livePx) {
-      this.eventBus.emit('mids', { mids: { [data.coin]: livePx } });
-      this.onUpdate();
+        const args: string[] = [];
+        for (const field of CTX_FIELDS) {
+          const value = ctx[field];
+          if (value !== undefined) args.push(field, value ?? '');
+        }
+        if (args.length > 0) pipeline.hset(KEYS.MARKET_CTX(coin), ...args);
+      });
+      await pipeline.exec();
+    } catch (err) {
+      logger.error({ err }, 'Failed to apply perp asset contexts');
     }
   }
 
