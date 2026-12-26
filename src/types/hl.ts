@@ -282,7 +282,9 @@ export interface HlL2Level {
   n: number;
 }
 
-export interface HlActiveAssetCtx {
-  coin: string;
-  ctx: HlAssetCtx;
-}
+type HlAssetCtxUpdate = {
+  [K in keyof HlAssetCtx]?: HlAssetCtx[K] | null;
+};
+
+/** Decoded `pac` payload: [dex, ctxs in universe order]. The first perp dex is "". */
+export type HlPerpAssetCtxs = Array<[string, HlAssetCtxUpdate[]]>;

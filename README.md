@@ -55,7 +55,7 @@ FEES_ENABLED=true
 FEE_RATE_TAKER=0.00035
 FEE_RATE_MAKER=0.0001
 FUNDING_ENABLED=true
-FUNDING_INTERVAL_MS=28800000
+FUNDING_INTERVAL_MS=3600000
 ```
 
 Bring your own Redis — any Redis 7+ works (local, Docker, Upstash, Redis Cloud, etc.).
@@ -248,7 +248,7 @@ Time-in-force behavior:
 - `crossed: true` in fills indicates a taker fill, `false` for maker
 - Disable with `FEES_ENABLED=false`
 
-**Funding rates** are applied every 8 hours (matching HL's schedule):
+**Funding rates** are applied every hour (matching HL, which quotes and charges an hourly rate):
 
 - Funding rates are sourced from live HyperLiquid market data
 - Longs pay when the funding rate is positive, shorts receive

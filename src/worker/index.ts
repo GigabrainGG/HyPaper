@@ -39,7 +39,7 @@ export class Worker {
     // Connect WebSocket and subscribe
     this.wsClient!.connect();
     this.wsClient!.subscribe({ type: 'allMids' });
-    this.wsClient!.subscribe({ type: 'activeAssetCtx' });
+    this.wsClient!.subscribe({ type: 'pac' });
 
     this.fundingWorker.start();
 
@@ -56,6 +56,7 @@ export class Worker {
       });
       const meta: HlMeta = await metaRes.json() as HlMeta;
       await redis.set(KEYS.MARKET_META, JSON.stringify(meta));
+      this.priceUpdater.setUniverse(meta.universe.map((asset) => asset.name));
       logger.info({ assets: meta.universe.length }, 'Seeded market meta');
 
       // Fetch metaAndAssetCtxs for initial prices

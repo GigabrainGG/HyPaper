@@ -10,7 +10,7 @@ vi.mock('../store/redis.js', () => ({
 
 const mockConfig = {
   FUNDING_ENABLED: true,
-  FUNDING_INTERVAL_MS: 28_800_000,
+  FUNDING_INTERVAL_MS: 3_600_000,
   FEES_ENABLED: false,
   FEE_RATE_TAKER: '0.00035',
   FEE_RATE_MAKER: '0.0001',
