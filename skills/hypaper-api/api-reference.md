@@ -56,15 +56,15 @@ Trigger orders always return `{ "resting": { "oid": ... } }` and fill asynchrono
 
 | TIF | Behavior |
 |-----|----------|
-| `Gtc` | Fills immediately if mid price crosses limit, otherwise rests on book |
-| `Ioc` | Must fill immediately or rejects |
+| `Gtc` | Takes what the book offers within the limit, rests the remainder |
+| `Ioc` | Takes what the book offers within the limit, cancels the rest; rejects if nothing is |
 | `Alo` | Post-only — rejects if it would fill immediately |
 
 **Validation:**
 - Max **50 orders** per request
 - `a` must be a valid asset index (check via `meta` endpoint)
 - `p` and `s` must be positive number strings
-- All of `a` (number), `b` (boolean), `p` (string), `s` (string), `r` (boolean), `t.limit.tif` (string) are required
+- All of `a` (number), `b` (boolean), `p` (string), `s` (string), `r` (boolean), and `t.limit.tif` or `t.trigger` are required
 
 **Status responses per order:**
 ```json
@@ -72,7 +72,7 @@ Trigger orders always return `{ "resting": { "oid": ... } }` and fill asynchrono
 { "resting": { "oid": 123, "cloid": "my-cloid" } }
 { "filled": { "totalSz": "1", "avgPx": "50010.5", "oid": 123 } }
 { "filled": { "totalSz": "1", "avgPx": "50010.5", "oid": 123, "cloid": "my-cloid" } }
-{ "error": "Insufficient margin" }
+{ "error": "Insufficient margin to place order. asset=0" }
 ```
 
 ### action.type: "cancel"
@@ -357,7 +357,7 @@ IOC at a price above market ensures immediate fill:
 }
 ```
 
-Fill price will be VWAP from the L2 book, not your limit price.
+Fill price will be VWAP from the L2 book, not your limit price. Check `totalSz`: it can be less than you asked for.
 
 ### Pattern: Open long + set stop-loss + take-profit
 
@@ -408,17 +408,22 @@ POST /hypaper: { "type": "resetAccount", "user": "0xagent" }
 | `"Missing or invalid action"` | No `action` field, not an object, or missing `action.type` |
 | `"Missing orders array"` | `action.orders` is missing or empty |
 | `"Max 50 orders per request"` | More than 50 orders in one request |
-| `"Invalid order wire format"` | Missing or wrong types for `a`, `b`, `p`, `s`, `r`, or `t.limit.tif` |
+| `"Invalid order wire format"` | Missing or wrong types for `a`, `b`, `p`, `s`, `r`, or `t` |
 | `"Size and price must be positive"` | `p` or `s` parses to <= 0 |
 | `"Unknown asset {n}"` | Asset index not in `meta.universe` |
-| `"No market price available"` | No mid price in Redis yet (server just started) |
-| `"IOC order could not be filled"` | IOC can't fill at current mid price |
-| `"ALO order would have crossed"` | ALO (post-only) would match immediately |
-| `"Insufficient margin"` | Not enough available margin for this order |
+| `"Order could not immediately match against any resting orders."` | IOC: nothing on offer within the limit |
+| `"Post only order would have immediately matched, bbo was ..."` | ALO would fill immediately |
+| `"Insufficient margin to place order."` | Not enough available margin |
+| `"Order book unavailable, order not placed."` | HyperLiquid gave no current book; try again |
+| `"Reduce only order would increase position."` | Nothing to reduce |
+| `"Price must be divisible by tick size."` | Too many digits in the price |
+| `"Order has invalid size."` | More decimals than `szDecimals` |
+| `"Order must have minimum value of $10."` | Order too small |
+| `"Invalid TP/SL price."` | The trigger would fire at once |
 | `"Missing cancels array"` | `action.cancels` is missing or empty |
 | `"Order {oid} not found"` | Bad OID or belongs to different wallet |
 | `"cloid {cloid} not found"` | Client order ID doesn't exist for this wallet |
-| `"Leverage must be between 1 and 200"` | Out of range |
+| `"Invalid leverage value. BTC allows 1 to 40"` | Out of range |
 | `"Unsupported action type: {type}"` | Unknown action type |
 
 ### /info errors

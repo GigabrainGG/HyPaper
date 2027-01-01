@@ -2,7 +2,16 @@ import { Hono } from 'hono';
 import { placeOrders, cancelOrders, cancelByCloid, updateLeverage } from '../../engine/order.js';
 import { ensureAccount } from '../middleware/auth.js';
 import { logger } from '../../utils/logger.js';
-import type { HlExchangeAction } from '../../types/hl.js';
+import type { HlExchangeAction, HlOrderType } from '../../types/hl.js';
+
+function isValidOrderType(t: HlOrderType | undefined): boolean {
+  if (t?.trigger) {
+    const { isMarket, triggerPx, tpsl } = t.trigger;
+    return typeof isMarket === 'boolean' && typeof triggerPx === 'string' &&
+      Number.isFinite(Number(triggerPx)) && Number(triggerPx) > 0 && (tpsl === 'tp' || tpsl === 'sl');
+  }
+  return ['Gtc', 'Ioc', 'Alo'].includes(t?.limit?.tif ?? '');
+}
 
 export const exchangeRouter = new Hono();
 
@@ -34,7 +43,7 @@ exchangeRouter.post('/', async (c) => {
         for (const o of action.orders) {
           if (typeof o.a !== 'number' || typeof o.b !== 'boolean' ||
               typeof o.p !== 'string' || typeof o.s !== 'string' ||
-              typeof o.r !== 'boolean' || !o.t?.limit?.tif) {
+              typeof o.r !== 'boolean' || !isValidOrderType(o.t)) {
             return c.json({ status: 'err', response: 'Invalid order wire format' }, 400);
           }
           const size = Number(o.s);
@@ -98,11 +107,8 @@ exchangeRouter.post('/', async (c) => {
         if (typeof action.asset !== 'number' || typeof action.leverage !== 'number' || typeof action.isCross !== 'boolean') {
           return c.json({ status: 'err', response: 'updateLeverage requires asset (number), leverage (number), isCross (boolean)' }, 400);
         }
-        if (action.leverage < 1 || action.leverage > 200) {
-          return c.json({ status: 'err', response: 'Leverage must be between 1 and 200' }, 400);
-        }
-
-        await updateLeverage(wallet, action.asset, action.isCross, action.leverage);
+        const error = await updateLeverage(wallet, action.asset, action.isCross, action.leverage);
+        if (error) return c.json({ status: 'err', response: error }, 400);
         return c.json({
           status: 'ok',
           response: { type: 'default' },

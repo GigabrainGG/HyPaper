@@ -12,10 +12,10 @@ export interface HlOrderWire {
   c?: string;      // cloid (client order ID)
 }
 
-export interface HlOrderType {
-  limit: HlLimitOrder;
-  trigger?: HlTriggerOrder;
-}
+/** HL sends one or the other. */
+export type HlOrderType =
+  | { limit: HlLimitOrder; trigger?: HlTriggerOrder }
+  | { trigger: HlTriggerOrder; limit?: HlLimitOrder };
 
 export interface HlLimitOrder {
   tif: 'Gtc' | 'Ioc' | 'Alo';
@@ -107,6 +107,12 @@ export interface HlInfoRequest {
 
 export interface HlMeta {
   universe: HlAssetInfo[];
+  marginTables?: Array<[number, { marginTiers: HlMarginTier[] }]>;
+}
+
+export interface HlMarginTier {
+  lowerBound: string;
+  maxLeverage: number;
 }
 
 export interface HlAssetInfo {
@@ -114,6 +120,8 @@ export interface HlAssetInfo {
   szDecimals: number;
   maxLeverage: number;
   onlyIsolated?: boolean;
+  isDelisted?: boolean;
+  marginTableId?: number;
 }
 
 export interface HlAssetCtx {

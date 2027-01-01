@@ -1,98 +1,85 @@
 import { redis } from '../store/redis.js';
 import { KEYS } from '../store/keys.js';
+import { getAssetInfo } from '../store/meta.js';
 import { config } from '../config.js';
 import { logger } from '../utils/logger.js';
-import { mul, add, neg, isZero } from '../utils/math.js';
+import { withUserLock } from '../utils/user-lock.js';
+import { getLeverage, isolatedMarginOf } from '../engine/margin.js';
+import { D, mul, add, sub, neg, isZero } from '../utils/math.js';
 
 export class FundingWorker {
-  private intervalId: ReturnType<typeof setInterval> | null = null;
+  private timer: ReturnType<typeof setTimeout> | null = null;
 
   start(): void {
-    if (this.intervalId) return;
-    this.intervalId = setInterval(() => {
-      this.applyFunding().catch((err) => {
-        logger.error({ err }, 'Funding worker error');
-      });
-    }, config.FUNDING_INTERVAL_MS);
+    if (this.timer) return;
+    this.scheduleNext();
     logger.info({ intervalMs: config.FUNDING_INTERVAL_MS }, 'Funding worker started');
   }
 
   stop(): void {
-    if (this.intervalId) {
-      clearInterval(this.intervalId);
-      this.intervalId = null;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
       logger.info('Funding worker stopped');
     }
   }
 
+  /** On the hour, like HL. Counting from startup would skip funding at every restart. */
+  private scheduleNext(): void {
+    const interval = config.FUNDING_INTERVAL_MS;
+    this.timer = setTimeout(() => {
+      this.scheduleNext();
+      this.applyFunding().catch((err) => {
+        logger.error({ err }, 'Funding worker error');
+      });
+    }, interval - (Date.now() % interval));
+  }
+
   async applyFunding(): Promise<void> {
     if (!config.FUNDING_ENABLED) return;
+    for (const userId of await redis.smembers(KEYS.USERS_ACTIVE)) {
+      await withUserLock(userId, () => this.applyFundingToUser(userId));
+    }
+  }
 
-    const userIds = await redis.smembers(KEYS.USERS_ACTIVE);
-    if (userIds.length === 0) return;
+  private async applyFundingToUser(userId: string): Promise<void> {
+    const assets = await redis.smembers(KEYS.USER_POSITIONS(userId));
+    if (assets.length === 0) {
+      // No positions — lazy cleanup
+      await redis.srem(KEYS.USERS_ACTIVE, userId);
+      return;
+    }
 
-    for (const userId of userIds) {
-      const assets = await redis.smembers(KEYS.USER_POSITIONS(userId));
-      if (assets.length === 0) {
-        // No positions — lazy cleanup
-        await redis.srem(KEYS.USERS_ACTIVE, userId);
-        continue;
-      }
+    for (const assetStr of assets) {
+      const asset = parseInt(assetStr, 10);
+      const posKey = KEYS.USER_POS(userId, asset);
+      const pos = await redis.hgetall(posKey);
+      if (!pos.coin || isZero(pos.szi ?? '0')) continue;
+
+      const ctx = await redis.hgetall(KEYS.MARKET_CTX(pos.coin));
+      const fundingRate = ctx.funding;
+      // HL values the position at the oracle price for funding, not the mark price.
+      const px = ctx.oraclePx || ctx.markPx;
+      if (!fundingRate || isZero(fundingRate) || !px || isZero(px)) continue;
+
+      // Longs pay when the rate is positive, shorts when it is negative.
+      const charge = mul(mul(pos.szi, px), fundingRate);
 
       const pipeline = redis.pipeline();
-      let hasCharge = false;
+      pipeline.hincrbyfloat(KEYS.USER_ACCOUNT(userId), 'balance', D(neg(charge)).toFixed());
+      pipeline.hset(posKey,
+        'cumFunding', add(pos.cumFunding ?? '0', charge),
+        'cumFundingSinceOpen', add(pos.cumFundingSinceOpen ?? '0', charge),
+        'cumFundingSinceChange', add(pos.cumFundingSinceChange ?? '0', charge),
+      );
 
-      for (const assetStr of assets) {
-        const asset = parseInt(assetStr, 10);
-        const posKey = KEYS.USER_POS(userId, asset);
-        const posData = await redis.hgetall(posKey);
-
-        const szi = posData.szi ?? '0';
-        if (isZero(szi)) continue;
-
-        const coin = posData.coin;
-        if (!coin) continue;
-
-        // Read funding rate and mark price from market context
-        const ctxData = await redis.hgetall(KEYS.MARKET_CTX(coin));
-        const fundingRate = ctxData.funding;
-        if (!fundingRate || isZero(fundingRate)) continue;
-
-        const markPx = ctxData.markPx;
-        if (!markPx || isZero(markPx)) continue;
-
-        // fundingCharge = szi × markPx × fundingRate
-        // Longs pay when rate is positive (charge is positive for longs)
-        const fundingCharge = mul(mul(szi, markPx), fundingRate);
-
-        const oldCumFunding = posData.cumFunding ?? '0';
-        const oldCumFundingSinceOpen = posData.cumFundingSinceOpen ?? '0';
-        const oldCumFundingSinceChange = posData.cumFundingSinceChange ?? '0';
-
-        // Deduct from balance (neg because longs pay positive rate)
-        pipeline.hincrbyfloat(KEYS.USER_ACCOUNT(userId), 'balance', neg(fundingCharge));
-
-        // Update cumulative funding on position
-        pipeline.hset(posKey,
-          'cumFunding', add(oldCumFunding, fundingCharge),
-          'cumFundingSinceOpen', add(oldCumFundingSinceOpen, fundingCharge),
-          'cumFundingSinceChange', add(oldCumFundingSinceChange, fundingCharge),
-        );
-
-        hasCharge = true;
-
-        logger.debug({
-          userId,
-          coin,
-          szi,
-          fundingRate,
-          fundingCharge,
-        }, 'Applied funding');
+      const { leverage, isCross } = await getLeverage(userId, asset, await getAssetInfo(asset));
+      if (!isCross) {
+        pipeline.hset(posKey, 'isolatedMargin', sub(isolatedMarginOf(pos, leverage), charge));
       }
+      await pipeline.exec();
 
-      if (hasCharge) {
-        await pipeline.exec();
-      }
+      logger.debug({ userId, coin: pos.coin, szi: pos.szi, fundingRate, charge }, 'Applied funding');
     }
   }
 }

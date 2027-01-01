@@ -7,6 +7,9 @@ if (existsSync(envPath) && typeof process.loadEnvFile === 'function') {
   process.loadEnvFile(envPath);
 }
 
+// Not z.coerce.boolean(): that reads the text "false" as true.
+const flag = z.enum(['true', 'false', '1', '0']).default('true').transform((v) => v === 'true' || v === '1');
+
 const envSchema = z.object({
   DATABASE_URL: z.string(),
   REDIS_URL: z.string().default('redis://localhost:6379'),
@@ -19,10 +22,10 @@ const envSchema = z.object({
   WS_RECONNECT_MAX_MS: z.coerce.number().default(30000),
   RATE_LIMIT_MAX: z.coerce.number().default(120),
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(60_000),
-  FEES_ENABLED: z.coerce.boolean().default(true),
-  FEE_RATE_TAKER: z.string().default('0.00035'),
-  FEE_RATE_MAKER: z.string().default('0.0001'),
-  FUNDING_ENABLED: z.coerce.boolean().default(true),
+  FEES_ENABLED: flag,
+  FEE_RATE_TAKER: z.string().default('0.00045'),
+  FEE_RATE_MAKER: z.string().default('0.00015'),
+  FUNDING_ENABLED: flag,
   FUNDING_INTERVAL_MS: z.coerce.number().default(3_600_000),
 });
 

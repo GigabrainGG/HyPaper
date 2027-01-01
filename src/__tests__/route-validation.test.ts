@@ -40,6 +40,21 @@ describe('route validation', () => {
     redisMock.flushall();
   });
 
+  it.each([
+    ['accepts a stop order as HL clients send it', { isMarket: true, triggerPx: '49000', tpsl: 'sl' }, 200],
+    ['rejects a stop order without a usable trigger price', { isMarket: true, triggerPx: 'NaN', tpsl: 'sl' }, 400],
+  ])('%s', async (_name, trigger, status) => {
+    const app = new Hono();
+    app.route('/exchange', exchangeRouter);
+    const order = { a: 0, b: false, p: '48000', s: '1', r: true, t: { trigger } };
+    const res = await app.request('/exchange', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ wallet: '0xabc', action: { type: 'order', grouping: 'na', orders: [order] } }),
+    });
+    expect(res.status).toBe(status);
+  });
+
   it('rejects NaN order sizes on /exchange', async () => {
     const app = new Hono();
     app.route('/exchange', exchangeRouter);

@@ -49,7 +49,8 @@ export class RedisMock {
 
   // --- Hash commands ---
 
-  async hset(key: string, ...args: string[]): Promise<number> {
+  async hset(key: string, ...input: Array<string | Record<string, string>>): Promise<number> {
+    const args = input.flatMap((a) => (typeof a === 'string' ? [a] : Object.entries(a).flat()));
     if (!this.hashes.has(key)) this.hashes.set(key, new Map());
     const hash = this.hashes.get(key)!;
     let count = 0;
@@ -167,7 +168,7 @@ class PipelineMock {
     this.redis = redis;
   }
 
-  hset(key: string, ...args: string[]): this {
+  hset(key: string, ...args: Array<string | Record<string, string>>): this {
     this.commands.push(() => this.redis.hset(key, ...args));
     return this;
   }

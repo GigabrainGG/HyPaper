@@ -3,6 +3,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { redis } from '../store/redis.js';
 import { KEYS } from '../store/keys.js';
 import { logger } from '../utils/logger.js';
+import { sub } from '../utils/math.js';
 import type { IncomingMessage } from 'node:http';
 import type { Server } from 'node:http';
 import type {
@@ -200,7 +201,7 @@ export class HyPaperWsServer {
             coin: order.coin,
             side: order.isBuy ? 'B' : 'A',
             limitPx: order.limitPx,
-            sz: order.sz,
+            sz: sub(order.sz, order.filledSz),
             oid: order.oid,
             timestamp: order.createdAt,
             origSz: order.sz,
