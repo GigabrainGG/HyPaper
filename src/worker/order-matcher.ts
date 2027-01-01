@@ -67,7 +67,12 @@ export class OrderMatcher {
   private async liquidateAccounts(): Promise<void> {
     const userIds: string[] = await redis.smembers(KEYS.USERS_ACTIVE);
     await Promise.all(userIds.map((userId) =>
-      this.guard(userId, () => liquidateIfNeeded(this.eventBus, userId))));
+      this.guard(userId, async () => {
+        // The next fill adds the user again.
+        const positions = await redis.smembers(KEYS.USER_POSITIONS(userId));
+        if (positions.length === 0) await redis.srem(KEYS.USERS_ACTIVE, userId);
+        else await liquidateIfNeeded(this.eventBus, userId);
+      })));
   }
 
   /** One user's failure must not stop matching or liquidation for the rest. */

@@ -134,7 +134,13 @@ async function cachedProxyToHL(c: any, body: Record<string, unknown>) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data = await res.json();
+  const data = await res.json().catch(() => null);
+  if (!res.ok || data === null) {
+    // HL answers its rate limit with an empty body. Passed on as 200 it looks like "no data".
+    const status = res.ok ? 502 : res.status;
+    logger.warn({ type: body.type, status }, 'HL request failed');
+    return c.json({ error: `HyperLiquid answered ${status}` }, status);
+  }
 
   const ttl = PROXY_TTL[body.type as string] ?? DEFAULT_PROXY_TTL;
   proxyCache.set(key, { data, expiry: now + ttl });

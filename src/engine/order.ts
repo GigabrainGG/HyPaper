@@ -15,11 +15,24 @@ import { eventBus } from '../worker/index.js';
 import type { HlOrderWire, HlCancelRequest, HlCancelByCloidRequest, HlOrderResponseStatus } from '../types/hl.js';
 import type { PaperOrder } from '../types/order.js';
 
+/**
+ * The whole batch runs under one lock. Otherwise the position could close between
+ * the entry and its TP/SL, which would then stay behind and hit the next position.
+ */
 export async function placeOrders(
   userId: string,
   orders: HlOrderWire[],
   grouping: string,
 ): Promise<HlOrderResponseStatus[]> {
+  return withUserLock(userId, () => placeBatch(userId, orders, grouping));
+}
+
+async function placeBatch(
+  userId: string,
+  orders: HlOrderWire[],
+  grouping: string,
+): Promise<HlOrderResponseStatus[]> {
+  const receivedAt = Date.now();
   const results: HlOrderResponseStatus[] = [];
   let parentOid: number | undefined;
   // normalTpsl: the first order is the entry, the others protect it. TP/SL sent
@@ -34,8 +47,7 @@ export async function placeOrders(
         continue;
       }
 
-      const result = await withUserLock(userId, () =>
-        placeSingleOrder(userId, wire, grouping, isChild ? parentOid : undefined));
+      const result = await placeSingleOrder(userId, wire, grouping, receivedAt, isChild ? parentOid : undefined);
       results.push(result);
 
       if (i === 0 && typeof result === 'object') {
@@ -55,9 +67,9 @@ async function placeSingleOrder(
   userId: string,
   wire: HlOrderWire,
   grouping: string,
+  receivedAt: number,
   parentOid?: number,
 ): Promise<HlOrderResponseStatus> {
-  const receivedAt = Date.now();
   const { a: asset, b: isBuy, s: sz, p: limitPx, r: reduceOnly } = wire;
   const { trigger, limit } = wire.t;
   const tif = trigger || !limit ? 'Gtc' : limit.tif;

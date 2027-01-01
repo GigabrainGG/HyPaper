@@ -226,6 +226,15 @@ describe('two things at once', () => {
     expect(results.filter((r) => r.filled)).toHaveLength(1);
   });
 
+  it('does not leave a stop behind when the position closes while it is being placed', async () => {
+    await Promise.all([
+      placeOrders(USER, [wire(true, '1', '100000'), stop(false, '1', '98000')], 'normalTpsl'),
+      order(false, '1', '99000', { reduceOnly: true }),
+    ]);
+    expect((await state()).size('BTC')).toBe(0);
+    expect(await redis.smembers(KEYS.ORDERS_TRIGGERS)).toEqual([]);
+  });
+
   it('fills an order once when a second matcher runs', async () => {
     const { resting } = await order(true, '1', '99000', { tif: 'Gtc' });
     await btc(98000);
