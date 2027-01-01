@@ -22,12 +22,12 @@ async function main() {
   // Connect to Postgres
   await connectDb();
 
+  // Before the worker, which can fill orders left from the last run
+  startPgSink(eventBus);
+
   // Start worker (fetches market data, connects WS)
   worker = new Worker();
   await worker.start();
-
-  // Attach Postgres sink (async event listeners)
-  startPgSink(eventBus);
 
   // Start HTTP server
   const httpServer = serve({

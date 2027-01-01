@@ -1,44 +1,59 @@
 import { redis } from '../store/redis.js';
 import { KEYS } from '../store/keys.js';
+import { getAssetInfo } from '../store/meta.js';
 import { logger } from '../utils/logger.js';
-import { lte, gte, isZero, gt, lt } from '../utils/math.js';
+import { gte, lte, lt, isZero, abs } from '../utils/math.js';
 import { nextOid } from '../utils/id.js';
-import { checkMarginForOrder } from './margin.js';
-import { OrderMatcher } from '../worker/order-matcher.js';
-import { computeFillPrice } from '../utils/slippage.js';
+import { getL2Book } from '../utils/l2-cache.js';
+import { bbo, bestOpposingPx, quote, take } from '../utils/book.js';
+import { withUserLock } from '../utils/user-lock.js';
+import { checkMarginForOrder, getLeverage, getMarkPx } from './margin.js';
+import { applyFill, cancelOrder, fillableSize, getOrder } from './execution.js';
+import { saveOrder } from './order-store.js';
+import { isBelowMinNotional, isTriggered, orderFormatError } from './rules.js';
 import { eventBus } from '../worker/index.js';
-import type { HlOrderWire, HlCancelRequest, HlCancelByCloidRequest, HlOrderResponseStatus, HlMeta } from '../types/hl.js';
+import type { HlOrderWire, HlCancelRequest, HlCancelByCloidRequest, HlOrderResponseStatus } from '../types/hl.js';
 import type { PaperOrder } from '../types/order.js';
 
-const matcher = new OrderMatcher(eventBus);
-
-export async function resolveAssetCoin(asset: number): Promise<string | null> {
-  const metaRaw = await redis.get(KEYS.MARKET_META);
-  if (!metaRaw) return null;
-  const meta: HlMeta = JSON.parse(metaRaw);
-  if (asset < 0 || asset >= meta.universe.length) return null;
-  return meta.universe[asset].name;
-}
-
-export async function getAssetDecimals(asset: number): Promise<number> {
-  const metaRaw = await redis.get(KEYS.MARKET_META);
-  if (!metaRaw) return 0;
-  const meta: HlMeta = JSON.parse(metaRaw);
-  if (asset < 0 || asset >= meta.universe.length) return 0;
-  return meta.universe[asset].szDecimals;
-}
-
+/**
+ * The whole batch runs under one lock. Otherwise the position could close between
+ * the entry and its TP/SL, which would then stay behind and hit the next position.
+ */
 export async function placeOrders(
   userId: string,
   orders: HlOrderWire[],
   grouping: string,
 ): Promise<HlOrderResponseStatus[]> {
-  const results: HlOrderResponseStatus[] = [];
+  return withUserLock(userId, () => placeBatch(userId, orders, grouping));
+}
 
-  for (const wire of orders) {
+async function placeBatch(
+  userId: string,
+  orders: HlOrderWire[],
+  grouping: string,
+): Promise<HlOrderResponseStatus[]> {
+  const receivedAt = Date.now();
+  const results: HlOrderResponseStatus[] = [];
+  let parentOid: number | undefined;
+  // normalTpsl: the first order is the entry, the others protect it. TP/SL sent
+  // without an entry protects an open position, so it must be active at once.
+  const hasEntry = grouping === 'normalTpsl' && !orders[0]?.t.trigger;
+
+  for (const [i, wire] of orders.entries()) {
     try {
-      const result = await placeSingleOrder(userId, wire, grouping);
+      const isChild = hasEntry && i > 0;
+      if (isChild && parentOid === undefined) {
+        results.push({ error: 'Parent order was rejected' });
+        continue;
+      }
+
+      const result = await placeSingleOrder(userId, wire, grouping, receivedAt, isChild ? parentOid : undefined);
       results.push(result);
+
+      if (i === 0 && typeof result === 'object') {
+        if ('resting' in result) parentOid = result.resting.oid;
+        if ('filled' in result) parentOid = result.filled.oid;
+      }
     } catch (err) {
       logger.error({ err, wire }, 'Error placing order');
       results.push({ error: String(err) });
@@ -52,223 +67,119 @@ async function placeSingleOrder(
   userId: string,
   wire: HlOrderWire,
   grouping: string,
+  receivedAt: number,
+  parentOid?: number,
 ): Promise<HlOrderResponseStatus> {
-  const coin = await resolveAssetCoin(wire.a);
-  if (!coin) return { error: `Unknown asset ${wire.a}` };
+  const { a: asset, b: isBuy, s: sz, p: limitPx, r: reduceOnly } = wire;
+  const { trigger, limit } = wire.t;
+  const tif = trigger || !limit ? 'Gtc' : limit.tif;
 
-  const isBuy = wire.b;
-  const sz = wire.s;
-  const limitPx = wire.p;
-  const reduceOnly = wire.r;
-  const tif = wire.t.limit.tif;
-  const trigger = wire.t.trigger;
+  const info = await getAssetInfo(asset);
+  if (!info) return { error: `Unknown asset ${asset}` };
 
-  // For trigger orders
-  if (trigger) {
-    return placeTriggeredOrder(userId, wire.a, coin, isBuy, sz, limitPx, reduceOnly, trigger, wire.c, grouping);
-  }
+  const formatError = orderFormatError(asset, info, sz, limitPx, trigger?.triggerPx);
+  if (formatError) return { error: formatError };
 
-  // Get current mid price for immediate fill check
-  const midPx = await redis.hget(KEYS.MARKET_MIDS, coin);
-
-  // IOC: fill immediately if price crosses, otherwise cancel
-  if (tif === 'Ioc') {
-    if (!midPx) return { error: 'No market price available' };
-
-    const wouldFill = isBuy ? lte(midPx, limitPx) : gte(midPx, limitPx);
-    if (!wouldFill) {
-      // IOC that can't fill immediately is cancelled
-      return { error: 'IOC order could not be filled' };
-    }
-
-    // Check margin
-    if (!reduceOnly) {
-      const hasMargin = await checkMarginForOrder(userId, wire.a, isBuy, sz, midPx);
-      if (!hasMargin) return { error: 'Insufficient margin' };
-    }
-
-    // Create and immediately fill
-    const oid = await nextOid();
-    const now = Date.now();
-    const order = buildOrder(oid, userId, wire.a, coin, isBuy, sz, limitPx, 'limit', tif, reduceOnly, grouping, wire.c, now);
-
-    await saveOrder(order);
-    const fillPx = await computeFillPrice(order, midPx);
-    await matcher.executeFill(order, fillPx);
-
-    return { filled: { totalSz: sz, avgPx: fillPx, oid, cloid: wire.c } };
-  }
-
-  // ALO: reject if would immediately fill (post-only)
-  if (tif === 'Alo') {
-    if (midPx) {
-      const wouldFill = isBuy ? lte(midPx, limitPx) : gte(midPx, limitPx);
-      if (wouldFill) {
-        return { error: 'ALO order would have crossed' };
-      }
-    }
-
-    // Check margin for resting
-    if (!reduceOnly) {
-      const hasMargin = await checkMarginForOrder(userId, wire.a, isBuy, sz, limitPx);
-      if (!hasMargin) return { error: 'Insufficient margin' };
-    }
-
-    const oid = await nextOid();
-    const now = Date.now();
-    const order = buildOrder(oid, userId, wire.a, coin, isBuy, sz, limitPx, 'limit', tif, reduceOnly, grouping, wire.c, now);
-
-    await saveOrder(order);
-    await restOrder(order);
-
-    return { resting: { oid, cloid: wire.c } };
-  }
-
-  // GTC: fill if crosses, else rest
-  if (midPx) {
-    const wouldFill = isBuy ? lte(midPx, limitPx) : gte(midPx, limitPx);
-    if (wouldFill) {
-      // Check margin
-      if (!reduceOnly) {
-        const hasMargin = await checkMarginForOrder(userId, wire.a, isBuy, sz, midPx);
-        if (!hasMargin) return { error: 'Insufficient margin' };
-      }
-
-      const oid = await nextOid();
-      const now = Date.now();
-      const order = buildOrder(oid, userId, wire.a, coin, isBuy, sz, limitPx, 'limit', tif, reduceOnly, grouping, wire.c, now);
-
-      await saveOrder(order);
-      const fillPx = await computeFillPrice(order, midPx);
-      await matcher.executeFill(order, fillPx);
-
-      return { filled: { totalSz: sz, avgPx: fillPx, oid, cloid: wire.c } };
-    }
-  }
-
-  // Rest the order
-  if (!reduceOnly) {
-    const hasMargin = await checkMarginForOrder(userId, wire.a, isBuy, sz, limitPx);
-    if (!hasMargin) return { error: 'Insufficient margin' };
-  }
-
-  const oid = await nextOid();
-  const now = Date.now();
-  const order = buildOrder(oid, userId, wire.a, coin, isBuy, sz, limitPx, 'limit', tif, reduceOnly, grouping, wire.c, now);
-
-  await saveOrder(order);
-  await restOrder(order);
-
-  return { resting: { oid, cloid: wire.c } };
-}
-
-async function placeTriggeredOrder(
-  userId: string,
-  asset: number,
-  coin: string,
-  isBuy: boolean,
-  sz: string,
-  limitPx: string,
-  reduceOnly: boolean,
-  trigger: { isMarket: boolean; triggerPx: string; tpsl: 'tp' | 'sl' },
-  cloid: string | undefined,
-  grouping: string,
-): Promise<HlOrderResponseStatus> {
-  const oid = await nextOid();
-  const now = Date.now();
-
-  const order = buildOrder(oid, userId, asset, coin, isBuy, sz, limitPx, 'trigger', 'Gtc', reduceOnly, grouping, cloid, now);
-  order.triggerPx = trigger.triggerPx;
-  order.tpsl = trigger.tpsl;
-  order.isMarket = trigger.isMarket;
-
-  await saveOrder(order);
-
-  // Add to triggers set
-  await redis.sadd(KEYS.ORDERS_TRIGGERS, oid.toString());
-  await redis.zadd(KEYS.USER_ORDERS(userId), now, oid.toString());
-
-  eventBus.emit('orderUpdate', { userId, order, status: 'open' });
-
-  return { resting: { oid, cloid } };
-}
-
-function buildOrder(
-  oid: number,
-  userId: string,
-  asset: number,
-  coin: string,
-  isBuy: boolean,
-  sz: string,
-  limitPx: string,
-  orderType: 'limit' | 'trigger',
-  tif: 'Gtc' | 'Ioc' | 'Alo',
-  reduceOnly: boolean,
-  grouping: string,
-  cloid: string | undefined,
-  now: number,
-): PaperOrder {
-  return {
-    oid,
-    cloid,
+  const order: PaperOrder = {
+    oid: 0,
+    cloid: wire.c,
     userId,
     asset,
-    coin,
+    coin: info.name,
     isBuy,
     sz,
     limitPx,
-    orderType,
+    orderType: trigger ? 'trigger' : 'limit',
     tif,
     reduceOnly,
+    triggerPx: trigger?.triggerPx,
+    tpsl: trigger?.tpsl,
+    isMarket: trigger?.isMarket,
+    parentOid,
     grouping: grouping as PaperOrder['grouping'],
     status: 'open',
     filledSz: '0',
     avgPx: '0',
-    createdAt: now,
-    updatedAt: now,
-  };
-}
-
-async function saveOrder(order: PaperOrder): Promise<void> {
-  const data: Record<string, string> = {
-    oid: order.oid.toString(),
-    userId: order.userId,
-    asset: order.asset.toString(),
-    coin: order.coin,
-    isBuy: order.isBuy.toString(),
-    sz: order.sz,
-    limitPx: order.limitPx,
-    orderType: order.orderType,
-    tif: order.tif,
-    reduceOnly: order.reduceOnly.toString(),
-    grouping: order.grouping,
-    status: order.status,
-    filledSz: order.filledSz,
-    avgPx: order.avgPx,
-    createdAt: order.createdAt.toString(),
-    updatedAt: order.updatedAt.toString(),
+    createdAt: receivedAt,
+    updatedAt: receivedAt,
   };
 
-  if (order.cloid) data.cloid = order.cloid;
-  if (order.triggerPx) data.triggerPx = order.triggerPx;
-  if (order.tpsl) data.tpsl = order.tpsl;
-  if (order.isMarket !== undefined) data.isMarket = order.isMarket.toString();
-
-  const pipeline = redis.pipeline();
-  pipeline.hset(KEYS.ORDER(order.oid), data);
-  if (order.cloid) {
-    pipeline.hset(KEYS.USER_CLOIDS(order.userId), order.cloid, order.oid.toString());
+  // Closing a whole position is allowed below the minimum, so that no dust gets stuck.
+  if (isBelowMinNotional(sz, limitPx) && !(reduceOnly && (await closesPosition(order)))) {
+    return { error: `Order must have minimum value of $10. asset=${asset}` };
   }
-  await pipeline.exec();
+
+  if (trigger) {
+    const markPx = await getMarkPx(order.coin);
+    if (!markPx || isTriggered(order, markPx)) return { error: `Invalid TP/SL price. asset=${asset}` };
+    return rest(order, KEYS.ORDERS_TRIGGERS);
+  }
+
+  const fillable = await fillableSize(order);
+  if (isZero(fillable)) {
+    return { error: `Reduce only order would increase position. asset=${asset}` };
+  }
+
+  const book = await getL2Book(order.coin, receivedAt);
+  const bestPx = book && bestOpposingPx(book, isBuy);
+  if (!book || !bestPx) {
+    // Never guess a price: a fill made up here would count as a real result.
+    return { error: `Order book unavailable, order not placed. asset=${asset}` };
+  }
+
+  const crosses = isBuy ? lte(bestPx, limitPx) : gte(bestPx, limitPx);
+
+  if (tif === 'Alo' && crosses) {
+    return { error: `Post only order would have immediately matched, bbo was ${bbo(book)}. asset=${asset}` };
+  }
+
+  const offer = crosses ? quote(book, userId, isBuy, fillable, limitPx) : null;
+  const hasOffer = offer !== null && !isZero(offer.sz);
+
+  if (tif === 'Ioc' && !hasOffer) {
+    return { error: `Order could not immediately match against any resting orders. asset=${asset}` };
+  }
+
+  // IOC needs margin for what it gets now; anything else for the whole order.
+  const needed = tif === 'Ioc' && hasOffer ? offer : { sz, px: limitPx };
+  if (!reduceOnly && !(await checkMarginForOrder(userId, asset, isBuy, needed.sz, needed.px))) {
+    return { error: `Insufficient margin to place order. asset=${asset}` };
+  }
+
+  if (!hasOffer) return rest(order, KEYS.ORDERS_OPEN);
+
+  order.oid = await nextOid();
+  await saveOrder(order);
+  take(book, userId, isBuy, offer.sz);
+  await applyFill(eventBus, order, {
+    ...offer,
+    isTaker: true,
+    ifPartial: tif === 'Ioc' ? 'cancel' : 'keep',
+  });
+  // What is left of a GTC order waits on the book under the same oid.
+  if (order.status === 'open') await addToWorkingSet(order, KEYS.ORDERS_OPEN);
+
+  return { filled: { totalSz: order.filledSz, avgPx: order.avgPx, oid: order.oid, cloid: order.cloid } };
 }
 
-async function restOrder(order: PaperOrder): Promise<void> {
+async function closesPosition(order: PaperOrder): Promise<boolean> {
+  const szi = (await redis.hget(KEYS.USER_POS(order.userId, order.asset), 'szi')) ?? '0';
+  return !isZero(szi) && !lt(order.sz, abs(szi));
+}
+
+async function rest(order: PaperOrder, set: string): Promise<HlOrderResponseStatus> {
+  order.oid = await nextOid();
+  await saveOrder(order);
+  await addToWorkingSet(order, set);
+  eventBus.emit('orderUpdate', { userId: order.userId, order: { ...order }, status: 'open' });
+  return { resting: { oid: order.oid, cloid: order.cloid } };
+}
+
+async function addToWorkingSet(order: PaperOrder, set: string): Promise<void> {
   const pipeline = redis.pipeline();
-  pipeline.sadd(KEYS.ORDERS_OPEN, order.oid.toString());
+  pipeline.sadd(set, order.oid.toString());
   pipeline.zadd(KEYS.USER_ORDERS(order.userId), order.createdAt, order.oid.toString());
   await pipeline.exec();
-
-  eventBus.emit('orderUpdate', { userId: order.userId, order, status: 'open' });
 }
 
 export async function cancelOrders(
@@ -277,50 +188,14 @@ export async function cancelOrders(
 ): Promise<HlOrderResponseStatus[]> {
   const results: HlOrderResponseStatus[] = [];
 
-  for (const cancel of cancels) {
-    const orderData = await redis.hgetall(KEYS.ORDER(cancel.o));
-    if (!orderData.oid || orderData.userId !== userId) {
-      results.push({ error: `Order ${cancel.o} not found` });
-      continue;
-    }
-
-    if (orderData.status !== 'open') {
-      results.push({ error: `Order ${cancel.o} is not open (status: ${orderData.status})` });
-      continue;
-    }
-
-    const now = Date.now();
-    const pipeline = redis.pipeline();
-    pipeline.hset(KEYS.ORDER(cancel.o), 'status', 'cancelled', 'updatedAt', now.toString());
-    pipeline.srem(KEYS.ORDERS_OPEN, cancel.o.toString());
-    pipeline.srem(KEYS.ORDERS_TRIGGERS, cancel.o.toString());
-    await pipeline.exec();
-
-    eventBus.emit('orderUpdate', {
-      userId,
-      order: {
-        oid: cancel.o,
-        coin: orderData.coin,
-        isBuy: orderData.isBuy === 'true',
-        sz: orderData.sz,
-        limitPx: orderData.limitPx,
-        status: 'cancelled',
-        asset: parseInt(orderData.asset, 10),
-        userId,
-        orderType: orderData.orderType,
-        tif: orderData.tif,
-        reduceOnly: orderData.reduceOnly === 'true',
-        grouping: orderData.grouping,
-        filledSz: orderData.filledSz ?? '0',
-        avgPx: orderData.avgPx ?? '0',
-        createdAt: parseInt(orderData.createdAt, 10),
-        updatedAt: now,
-        cloid: orderData.cloid || undefined,
-      } as PaperOrder,
-      status: 'cancelled',
-    });
-
-    results.push('success');
+  for (const { o: oid } of cancels) {
+    results.push(await withUserLock(userId, async () => {
+      const order = await getOrder(oid);
+      if (!order || order.userId !== userId) return { error: `Order ${oid} not found` };
+      if (order.status !== 'open') return { error: `Order ${oid} is not open (status: ${order.status})` };
+      await cancelOrder(eventBus, order);
+      return 'success';
+    }));
   }
 
   return results;
@@ -347,14 +222,29 @@ export async function cancelByCloid(
   return results;
 }
 
+/** Returns the reason HL would refuse, or null once the leverage is set. */
 export async function updateLeverage(
   userId: string,
   asset: number,
   isCross: boolean,
   leverage: number,
-): Promise<void> {
-  await redis.hset(KEYS.USER_LEV(userId, asset),
-    'leverage', leverage.toString(),
-    'isCross', isCross.toString(),
-  );
+): Promise<string | null> {
+  const info = await getAssetInfo(asset);
+  if (!info) return `Unknown asset ${asset}`;
+  if (!Number.isInteger(leverage) || leverage < 1 || leverage > info.maxLeverage) {
+    return `Invalid leverage value. ${info.name} allows 1 to ${info.maxLeverage}`;
+  }
+  if (isCross && info.onlyIsolated) return `${info.name} only allows isolated margin`;
+
+  return withUserLock(userId, async () => {
+    const isOpen = await redis.exists(KEYS.USER_POS(userId, asset));
+    const current = await getLeverage(userId, asset, info);
+    if (isOpen && current.isCross !== isCross) return 'Cannot switch leverage type with open position';
+
+    await redis.hset(KEYS.USER_LEV(userId, asset),
+      'leverage', leverage.toString(),
+      'isCross', isCross.toString(),
+    );
+    return null;
+  });
 }

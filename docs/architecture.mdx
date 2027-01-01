@@ -12,7 +12,7 @@ HyPaper is a stateful backend with three main subsystems that communicate throug
 │                   HyperLiquid                       │
 │              (real market data)                      │
 └──────────────────┬──────────────────────────────────┘
-                   │ WebSocket (allMids, activeAssetCtx)
+                   │ WebSocket (allMids, pac)
                    ▼
 ┌─────────────────────────────────────────────────────┐
 │                    Worker                            │
@@ -47,9 +47,9 @@ HyPaper is a stateful backend with three main subsystems that communicate throug
 ### Price updates
 
 1. Worker connects to HyperLiquid's WebSocket
-2. `PriceUpdater` parses incoming `allMids` and `activeAssetCtx` messages
-3. Mid prices written to `market:mids` Redis hash
-4. `EventBus.emit('mids')` triggers order matching and WebSocket broadcast
+2. `PriceUpdater` parses incoming `allMids` and `pac` (perp asset context) messages
+3. Mid prices written to `market:mids`; funding rates and mark prices to `market:ctx:{coin}`
+4. Each `allMids` update emits `mids` on the `EventBus`, which triggers order matching and WebSocket broadcast
 
 ### Order lifecycle
 
@@ -58,7 +58,7 @@ HyPaper is a stateful backend with three main subsystems that communicate throug
 3. Order saved to Redis hash `order:{oid}`
 4. **If price crosses immediately**: fill executed inline, response returns `filled`
 5. **If not**: order added to `orders:open` set, response returns `resting`
-6. On each price tick, `OrderMatcher.matchAll()` scans open orders and triggers
+6. On each price tick, `OrderMatcher.matchAll()` scans open orders, triggers and accounts to liquidate
 7. Fill creates/updates position, credits PnL to balance, emits events
 8. `pg-sink` listeners asynchronously persist fills and order updates to PostgreSQL
 
@@ -102,7 +102,10 @@ src/
 │   └── server.ts        # Hono app setup
 ├── engine/             # Trading logic
 │   ├── order.ts         # Order placement & cancellation
-│   ├── margin.ts        # Margin checks, PnL, liquidation
+│   ├── execution.ts     # Applies a fill to position, balance, order
+│   ├── liquidation.ts   # Closes accounts below maintenance margin
+│   ├── margin.ts        # Account state, margin, liquidation price
+│   ├── rules.ts         # HL order rules (tick, size, minimum)
 │   ├── position.ts      # Clearinghouse state builder
 │   └── fill.ts          # Fill history queries
 ├── worker/             # Background processes
@@ -118,7 +121,8 @@ src/
 │   └── server.ts        # /ws endpoint, subscriptions
 ├── utils/              # Shared utilities
 │   ├── math.ts          # decimal.js wrappers
-│   ├── slippage.ts      # VWAP fill price calculator
+│   ├── book.ts          # What an order gets from the book
+│   ├── user-lock.ts     # One change per account at a time
 │   └── l2-cache.ts      # L2 book cache
 ├── types/              # TypeScript interfaces
 │   ├── hl.ts            # HyperLiquid API types

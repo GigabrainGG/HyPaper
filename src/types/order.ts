@@ -19,6 +19,10 @@ export interface PaperOrder {
   triggerPx?: string;
   tpsl?: TpSl;
   isMarket?: boolean;
+  /** The trigger price was reached; the order is now working. */
+  triggered?: boolean;
+  /** For normalTpsl: the entry order this one protects. */
+  parentOid?: number;
   // grouping
   grouping: 'na' | 'normalTpsl' | 'positionTpsl';
   // status

@@ -20,8 +20,13 @@ vi.mock('../config.js', () => ({
   config: mockConfig,
 }));
 
+// A deep book with no spread, at the mid price of the test.
 vi.mock('../utils/l2-cache.js', () => ({
-  getL2Book: vi.fn().mockResolvedValue(null),
+  getL2Book: vi.fn(async (coin: string) => {
+    const px = await redisMock.hget(KEYS.MARKET_MIDS, coin);
+    const side = [{ px, sz: '1000', n: 1 }];
+    return px && { coin, levels: [side, side], time: 0 };
+  }),
 }));
 
 let tidCounter = 0;
@@ -31,6 +36,7 @@ vi.mock('../utils/id.js', () => ({
 }));
 
 const { OrderMatcher } = await import('../worker/order-matcher.js');
+const { applyFill } = await import('../engine/execution.js');
 
 describe('Fees', () => {
   let eventBus: EventEmitter;
@@ -114,11 +120,11 @@ describe('Fees', () => {
     };
   }
 
-  it('calculates taker fee on direct executeFill (IOC)', async () => {
+  it('calculates taker fee on an IOC fill', async () => {
     await seedUser('100000');
     const order = buildOrder({ sz: '1', limitPx: '50000' });
 
-    await matcher.executeFill(order, '50000', true);
+    await applyFill(eventBus, order, { sz: order.sz, px: '50000', isTaker: true, ifPartial: 'cancel' });
 
     expect(fillEvents).toHaveLength(1);
     const fill = fillEvents[0].fill;
@@ -140,12 +146,12 @@ describe('Fees', () => {
 
     expect(fillEvents).toHaveLength(1);
     const fill = fillEvents[0].fill;
-    // fee = 1 * 49000 * 0.0001 = 4.9 (uses midPx fallback when no L2)
-    expect(fill.fee).toBe('4.9');
+    // fee = 1 * 50000 * 0.0001 = 5 (a rested order fills at its limit)
+    expect(fill.fee).toBe('5');
     expect(fill.crossed).toBe(false);
 
     const account = await redisMock.hgetall(KEYS.USER_ACCOUNT(USER));
-    expect(parseFloat(account.balance)).toBeCloseTo(100000 - 4.9, 2);
+    expect(parseFloat(account.balance)).toBeCloseTo(100000 - 5, 2);
   });
 
   it('deducts fee from balance correctly alongside PnL', async () => {
@@ -160,7 +166,7 @@ describe('Fees', () => {
     await redisMock.sadd(KEYS.USER_POSITIONS(USER), '0');
 
     const order = buildOrder({ isBuy: false, sz: '1', limitPx: '52000' });
-    await matcher.executeFill(order, '52000', true);
+    await applyFill(eventBus, order, { sz: order.sz, px: '52000', isTaker: true, ifPartial: 'cancel' });
 
     // closedPnl = (52000 - 50000) * 1 = 2000
     // fee = 1 * 52000 * 0.00035 = 18.2
@@ -174,7 +180,7 @@ describe('Fees', () => {
     await seedUser('100000');
 
     const order = buildOrder({ sz: '1', limitPx: '50000' });
-    await matcher.executeFill(order, '50000', true);
+    await applyFill(eventBus, order, { sz: order.sz, px: '50000', isTaker: true, ifPartial: 'cancel' });
 
     expect(fillEvents).toHaveLength(1);
     expect(fillEvents[0].fill.fee).toBe('0');
@@ -188,7 +194,7 @@ describe('Fees', () => {
     await seedUser('100000');
 
     const order = buildOrder({ sz: '1', limitPx: '50000' });
-    await matcher.executeFill(order, '50000', true);
+    await applyFill(eventBus, order, { sz: order.sz, px: '50000', isTaker: true, ifPartial: 'cancel' });
 
     const activeUsers = await redisMock.smembers(KEYS.USERS_ACTIVE);
     expect(activeUsers).toContain(USER);

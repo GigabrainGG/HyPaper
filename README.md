@@ -52,10 +52,10 @@ PORT=3000
 DEFAULT_BALANCE=100000
 LOG_LEVEL=info
 FEES_ENABLED=true
-FEE_RATE_TAKER=0.00035
-FEE_RATE_MAKER=0.0001
+FEE_RATE_TAKER=0.00045
+FEE_RATE_MAKER=0.00015
 FUNDING_ENABLED=true
-FUNDING_INTERVAL_MS=28800000
+FUNDING_INTERVAL_MS=3600000
 ```
 
 Bring your own Redis — any Redis 7+ works (local, Docker, Upstash, Redis Cloud, etc.).
@@ -224,31 +224,33 @@ If your SDK sends `nonce`/`signature`/`vaultAddress`, that's fine — HyPaper ig
 
 ## Order matching
 
-Orders are matched against live mid prices from HyperLiquid on every WebSocket tick:
+Orders trade only against size that is really on HyperLiquid's book:
 
-- **Limit buy** fills when `midPx <= limitPx`
-- **Limit sell** fills when `midPx >= limitPx`
-- **Stop loss (sell/close long)** triggers when `midPx <= triggerPx`
-- **Stop loss (buy/close short)** triggers when `midPx >= triggerPx`
-- **Take profit (sell/close long)** triggers when `midPx >= triggerPx`
-- **Take profit (buy/close short)** triggers when `midPx <= triggerPx`
+- **Taker orders** walk the other side of the live L2 book up to the limit price. No book means no fill, never a guessed price.
+- **Resting orders** fill at their own price once the market trades through it. Size that is not on offer keeps resting.
+- **Stop-loss and take-profit** trigger on the mark price, like HyperLiquid.
+- **Liquidation** follows HyperLiquid's maintenance margin, on the mark price.
 
 Time-in-force behavior:
 
-- **GTC** — fills immediately if price crosses, otherwise rests on book
-- **IOC** — fills immediately or rejects
+- **GTC** — takes what is on offer, rests the remainder
+- **IOC** — takes what is on offer, cancels the remainder; rejects if nothing is
 - **ALO** — rejects if it would fill immediately (post-only)
+
+See [order matching](docs/concepts/order-matching.mdx) and [margin](docs/concepts/margin-and-leverage.mdx).
+
+Run **one** HyPaper instance per Redis database: orders, funding and liquidation for an account take turns inside the process.
 
 ## Fees & Funding
 
-**Maker/Taker fees** are enabled by default and match HyperLiquid's fee schedule:
+**Maker/Taker fees** are enabled by default and match HyperLiquid's base perps tier:
 
-- **Taker** (IOC, GTC immediate fill, triggers): 3.5 bps (`0.00035`)
-- **Maker** (rested limit orders filled by price movement): 1 bp (`0.0001`)
+- **Taker** (IOC, GTC immediate fill, triggers): 4.5 bps (`0.00045`)
+- **Maker** (rested limit orders filled by price movement): 1.5 bps (`0.00015`)
 - `crossed: true` in fills indicates a taker fill, `false` for maker
 - Disable with `FEES_ENABLED=false`
 
-**Funding rates** are applied every 8 hours (matching HL's schedule):
+**Funding rates** are applied every hour (matching HL, which quotes and charges an hourly rate):
 
 - Funding rates are sourced from live HyperLiquid market data
 - Longs pay when the funding rate is positive, shorts receive

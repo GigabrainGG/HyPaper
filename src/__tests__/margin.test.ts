@@ -5,7 +5,7 @@ vi.mock('../store/redis.js', () => ({
   redis: {},
 }));
 
-import { calculatePositionUnrealizedPnl, calculateLiquidationPrice } from '../engine/margin.js';
+import { calculateMaintenanceMargin, calculatePositionUnrealizedPnl } from '../engine/margin.js';
 
 describe('margin calculations', () => {
   describe('calculatePositionUnrealizedPnl', () => {
@@ -66,63 +66,16 @@ describe('margin calculations', () => {
     });
   });
 
-  describe('calculateLiquidationPrice', () => {
-    it('returns null for zero position', () => {
-      expect(calculateLiquidationPrice('0', '50000', '100000', 20)).toBeNull();
+  describe('calculateMaintenanceMargin', () => {
+    const btc = [{ lowerBound: '0.0', maxLeverage: 40 }, { lowerBound: '150000000.0', maxLeverage: 20 }];
+
+    it('is half the initial margin at max leverage', () => {
+      expect(calculateMaintenanceMargin('100000', btc)).toEqual({ margin: '1250', rate: '0.0125' });
     });
 
-    describe('long positions', () => {
-      it('calculates liquidation price for a long', () => {
-        // Long 1 BTC @ 50000, 20x leverage
-        // liqPx = entryPx * (1 - 1/lev + 1/(2*lev))
-        // = 50000 * (1 - 0.05 + 0.025) = 50000 * 0.975 = 48750
-        const liqPx = calculateLiquidationPrice('1', '50000', '100000', 20);
-        expect(liqPx).toBe('48750');
-      });
-
-      it('liquidation is closer to entry with higher leverage', () => {
-        const liq10x = calculateLiquidationPrice('1', '50000', '100000', 10);
-        const liq50x = calculateLiquidationPrice('1', '50000', '100000', 50);
-        // Higher leverage = closer liquidation
-        expect(Number(liq50x)).toBeGreaterThan(Number(liq10x!));
-      });
-
-      it('does not return negative liquidation price', () => {
-        const liqPx = calculateLiquidationPrice('1', '100', '100000', 1);
-        expect(Number(liqPx)).toBeGreaterThanOrEqual(0);
-      });
-    });
-
-    describe('short positions', () => {
-      it('calculates liquidation price for a short', () => {
-        // Short 1 BTC @ 50000, 20x leverage
-        // liqPx = entryPx * (1 + 1/lev - 1/(2*lev))
-        // = 50000 * (1 + 0.05 - 0.025) = 50000 * 1.025 = 51250
-        const liqPx = calculateLiquidationPrice('-1', '50000', '100000', 20);
-        expect(liqPx).toBe('51250');
-      });
-
-      it('liquidation is closer to entry with higher leverage', () => {
-        const liq10x = calculateLiquidationPrice('-1', '50000', '100000', 10);
-        const liq50x = calculateLiquidationPrice('-1', '50000', '100000', 50);
-        // Higher leverage for shorts = lower liq price (closer to entry)
-        expect(Number(liq50x)).toBeLessThan(Number(liq10x!));
-      });
-    });
-
-    describe('leverage edge cases', () => {
-      it('1x leverage: wide liquidation distance', () => {
-        const liqPx = calculateLiquidationPrice('1', '50000', '100000', 1);
-        // 50000 * (1 - 1 + 0.5) = 25000
-        expect(liqPx).toBe('25000');
-      });
-
-      it('200x leverage: very tight liquidation', () => {
-        const liqPx = calculateLiquidationPrice('1', '50000', '100000', 200);
-        // Very close to entry
-        expect(Number(liqPx)).toBeGreaterThan(49800);
-        expect(Number(liqPx)).toBeLessThan(50000);
-      });
+    it('equals notional * rate - deduction above the first tier', () => {
+      // HL: deduction = 150M * (0.025 - 0.0125) = 1,875,000
+      expect(calculateMaintenanceMargin('200000000', btc)).toEqual({ margin: '3125000', rate: '0.025' });
     });
   });
 });

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import WebSocket from 'ws';
+import { formatPrice, formatSize } from './hl-format.mjs';
 
 function parseArgs(argv) {
   const args = {};
@@ -53,20 +54,6 @@ function sleep(ms) {
 function toNumber(value, fallback) {
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-function formatPrice(value) {
-  const numeric = typeof value === 'number' ? value : Number(value);
-  assert(Number.isFinite(numeric) && numeric > 0, `Invalid price: ${value}`);
-  if (numeric >= 1000) return numeric.toFixed(2);
-  if (numeric >= 1) return numeric.toFixed(4);
-  return numeric.toFixed(6);
-}
-
-function formatSize(szDecimals) {
-  const decimals = Math.max(0, Math.min(toNumber(szDecimals, 3), 6));
-  if (decimals === 0) return '1';
-  return `0.${'0'.repeat(decimals - 1)}1`;
 }
 
 function normalizeBaseUrl(input) {
@@ -354,9 +341,10 @@ async function main() {
     const asset = meta.universe[assetIndex];
     const coin = asset.name;
     const midPrice = allMids[coin];
-    const size = formatSize(asset.szDecimals);
-    const lowPrice = formatPrice(Number(midPrice) * 0.5);
-    const highPrice = formatPrice(Number(midPrice) * 1.05);
+    const lowPrice = formatPrice(Number(midPrice) * 0.5, asset.szDecimals);
+    const highPrice = formatPrice(Number(midPrice) * 1.05, asset.szDecimals);
+    // Above HL's $10 minimum, also at the low price.
+    const size = formatSize(Math.max(20 / Number(lowPrice), 10 ** -asset.szDecimals), asset.szDecimals);
     const now = Date.now();
 
     summary.coin = coin;

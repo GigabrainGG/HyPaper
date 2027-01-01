@@ -13,10 +13,10 @@ Account Value = Balance + Total Unrealized PnL
 
 ## Leverage
 
-Default leverage is **20x cross-margin** for all assets. You can change it per-asset via `updateLeverage`:
+Default leverage is **20x cross-margin**, or the coin's maximum if that is lower. You can change it per-asset via `updateLeverage`:
 
-- Range: **1x** to **200x**
-- Modes: `cross` or `isolated`
+- Range: **1x** to the coin's `maxLeverage` (see `meta`)
+- Modes: `cross` or `isolated`. The mode cannot change while a position is open
 
 ## Margin calculation
 
@@ -33,7 +33,7 @@ Margin Needed = (order size × order price) / leverage
 Available Margin = Account Value - Total Margin Used
 ```
 
-The order is rejected with `"Insufficient margin"` if `marginNeeded > availableMargin`.
+The order is rejected with `Insufficient margin to place order.` if `marginNeeded > availableMargin`. Only the part of an order that grows the position needs margin. It is checked again when a resting order fills.
 
 <Note>
   **Reduce-only orders skip margin checks.** Since they only decrease positions, they free margin rather than consume it.
@@ -41,7 +41,7 @@ The order is rejected with `"Insufficient margin"` if `marginNeeded > availableM
 
 ## Unrealized PnL
 
-Calculated per-position against the current mark (mid) price:
+Calculated per-position against the current mark price:
 
 | Position | Formula |
 |----------|---------|
@@ -78,24 +78,30 @@ New Entry = (|currentSize| × currentEntry + fillSize × fillPrice)
 
 When you partially close, the entry price stays the same. When you flip (e.g., long to short), the new entry becomes the fill price.
 
-## Liquidation price
+## Maintenance margin
 
-A simplified model based on maintenance margin (half of initial margin):
+Half the initial margin at the coin's **maximum** leverage, whatever leverage you chose. For BTC (40x) that is 1.25% of the position. Large positions use HyperLiquid's margin tiers, from `meta`.
 
-| Position | Liquidation price |
-|----------|------------------|
-| **Long** | `entryPx × (1 - 1/leverage + 1/(2×leverage))` |
-| **Short** | `entryPx × (1 + 1/leverage - 1/(2×leverage))` |
+## Liquidation
 
-### Examples
+On every price update, an account is liquidated when its equity at the **mark price** falls below its maintenance margin. Cross positions share their collateral; each isolated position has only its own.
 
-| Leverage | Long entry $50,000 | Short entry $50,000 |
-|----------|-------------------|---------------------|
-| 5x | $40,000 | $60,000 |
-| 20x | $48,750 | $51,250 |
-| 50x | $49,500 | $50,500 |
-| 100x | $49,750 | $50,250 |
+1. Open orders of the affected positions are cancelled.
+2. Positions are closed through the book, largest first, until the rest is safe. What remains is yours. There is no fee.
+3. Below 2/3 of the maintenance margin, or if the book is too thin, the exchange takes the positions and all collateral behind them.
 
-<Warning>
-  HyPaper does not currently auto-liquidate positions. The liquidation price is provided for display purposes. Balances can go negative on extreme moves.
-</Warning>
+These fills have `dir` such as `Liquidated Cross Long`. HyperLiquid first closes 20% of positions above $100k; HyPaper closes them at once.
+
+```
+liquidationPx = markPx - side × marginAvailable / size / (1 - maintenanceRate × side)
+```
+
+`side` is 1 for long and -1 for short. `marginAvailable` is equity minus maintenance margin.
+
+### Example
+
+$10,000 in the account, long 1 BTC at $100,000:
+
+```
+100,000 - (10,000 - 1,250) / 1 / (1 - 0.0125) = $91,139
+```

@@ -35,13 +35,15 @@ Paper trading backend for HyperLiquid. Fake money, real prices, same wire format
 ## Key Mechanics
 
 - **Order matching** runs on every price tick from HyperLiquid
-- **Fill price** is VWAP from real L2 order book, clamped to limit price
-- **Fees**: Taker 3.5 bps, Maker 1 bp (enabled by default, matches HL). `crossed: true` = taker
-- **Funding**: Applied every 8h from live HL rates. Longs pay positive rates, shorts receive
+- **Fill price** is VWAP from the real L2 book, never worse than the limit. Only size on offer fills: always read `totalSz`
+- **Fees**: Taker 4.5 bps, Maker 1.5 bps (enabled by default, HL base tier). `crossed: true` = taker
+- **Funding**: Applied hourly from live HL rates. Longs pay positive rates, shorts receive
 - **Margin**: `marginNeeded = (size * price) / leverage`, default 20x cross
-- **TIF**: `Gtc` (rests on book), `Ioc` (fill or reject), `Alo` (post-only)
+- **TIF**: `Gtc` (rests on book), `Ioc` (fill what is on offer, cancel the rest), `Alo` (post-only)
 - **Position flipping**: excess size becomes opposite direction at fill price
-- **reduceOnly** orders skip margin checks
+- **reduceOnly** orders skip margin checks; rejected when there is nothing to reduce
+- **Liquidation**: on the mark price, at HL's maintenance margin. Fills have `dir` "Liquidated ..."
+- **TP/SL** trigger on the mark price
 
 ## Wire Field Reference
 

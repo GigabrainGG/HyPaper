@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { formatPrice, formatSize } from './hl-format.mjs';
+
 function parseArgs(argv) {
   const args = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -36,18 +38,6 @@ function httpUrl(baseUrl, path) {
 
 function nowIso() {
   return new Date().toISOString();
-}
-
-function roundPrice(value) {
-  if (value >= 1000) return value.toFixed(2);
-  if (value >= 1) return value.toFixed(4);
-  return value.toFixed(6);
-}
-
-function roundSize(value) {
-  if (value >= 1) return value.toFixed(4);
-  if (value >= 0.1) return value.toFixed(5);
-  return value.toFixed(6);
 }
 
 function extractFilledSize(status) {
@@ -106,14 +96,14 @@ async function postJson(baseUrl, path, body, timeoutMs) {
   }
 }
 
-async function resolveAssetIndex(baseUrl, coin, timeoutMs) {
+async function resolveAsset(baseUrl, coin, timeoutMs) {
   const meta = await postJson(baseUrl, '/info', { type: 'meta' }, timeoutMs);
   const universe = Array.isArray(meta?.universe) ? meta.universe : [];
   const index = universe.findIndex((asset) => asset?.name === coin);
   if (index < 0) {
     throw new Error(`Coin ${coin} not found in meta.universe`);
   }
-  return index;
+  return { index, szDecimals: universe[index].szDecimals };
 }
 
 function printHelp() {
@@ -148,7 +138,7 @@ Examples:
 }
 
 async function placeTpSl(context, fillPrice, fillSize) {
-  const { baseUrl, wallet, assetIndex, coin, tpPct, slPct, timeoutMs } = context;
+  const { baseUrl, wallet, assetIndex, szDecimals, coin, tpPct, slPct, timeoutMs } = context;
   if (tpPct <= 0 || slPct <= 0) {
     console.log(`[${nowIso()}] TP/SL disabled (tpPct=${tpPct}, slPct=${slPct})`);
     return;
@@ -156,15 +146,15 @@ async function placeTpSl(context, fillPrice, fillSize) {
 
   const tpTrigger = fillPrice * (1 + tpPct / 100);
   const slTrigger = fillPrice * (1 - slPct / 100);
-  const size = roundSize(fillSize);
-  const tpPx = roundPrice(tpTrigger);
-  const slPx = roundPrice(slTrigger);
+  const size = formatSize(fillSize, szDecimals);
+  const tpPx = formatPrice(tpTrigger, szDecimals);
+  const slPx = formatPrice(slTrigger, szDecimals);
 
   const tpSlPayload = {
     wallet,
     action: {
       type: 'order',
-      grouping: 'normalTpsl',
+      grouping: 'positionTpsl',
       orders: [
         {
           a: assetIndex,
@@ -217,6 +207,7 @@ async function placeHourlyLong(context) {
     tif,
     timeoutMs,
     assetIndex,
+    szDecimals,
   } = context;
 
   await getJson(baseUrl, '/health', timeoutMs);
@@ -241,8 +232,8 @@ async function placeHourlyLong(context) {
         {
           a: assetIndex,
           b: true,
-          p: roundPrice(limit),
-          s: roundSize(size),
+          p: formatPrice(limit, szDecimals),
+          s: formatSize(size, szDecimals),
           r: false,
           t: { limit: { tif } },
         },
@@ -268,7 +259,7 @@ async function placeHourlyLong(context) {
   const entryPx = position?.entryPx ?? '-';
 
   console.log(
-    `[${nowIso()}] ${coin} buy sent | mid=${roundPrice(mid)} limit=${roundPrice(limit)} size=${roundSize(size)} status=${JSON.stringify(status)} | position.szi=${longSize} entryPx=${entryPx}`,
+    `[${nowIso()}] ${coin} buy sent | mid=${formatPrice(mid, szDecimals)} limit=${formatPrice(limit, szDecimals)} size=${formatSize(size, szDecimals)} status=${JSON.stringify(status)} | position.szi=${longSize} entryPx=${entryPx}`,
   );
 
   if (filledSize !== null && filledPrice !== null) {
@@ -322,7 +313,7 @@ async function main() {
     throw new Error(`--leverage must be in range 1-200, got "${leverage}"`);
   }
 
-  const assetIndex = await resolveAssetIndex(baseUrl, coin, timeoutMs);
+  const { index: assetIndex, szDecimals } = await resolveAsset(baseUrl, coin, timeoutMs);
   console.log(
     `[${nowIso()}] Strategy: ${coin} long | baseUrl=${baseUrl} wallet=${wallet} usd=${usdNotional} slippageBps=${slippageBps} tif=${tif} tpPct=${tpPct} slPct=${slPct} intervalMinutes=${intervalMinutes} aligned=${alignToInterval} assetIndex=${assetIndex}`,
   );
@@ -356,6 +347,7 @@ async function main() {
     slPct,
     timeoutMs,
     assetIndex,
+    szDecimals,
   };
 
   if (once) {

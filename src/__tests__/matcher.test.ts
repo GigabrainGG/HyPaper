@@ -20,9 +20,13 @@ vi.mock('../config.js', () => ({
   },
 }));
 
-// Mock L2 cache to return null (falls back to mid price)
+// A deep book with no spread, at the mid price of the test.
 vi.mock('../utils/l2-cache.js', () => ({
-  getL2Book: vi.fn().mockResolvedValue(null),
+  getL2Book: vi.fn(async (coin: string) => {
+    const px = await redisMock.hget(KEYS.MARKET_MIDS, coin);
+    const side = [{ px, sz: '1000', n: 1 }];
+    return px && { coin, levels: [side, side], time: 0 };
+  }),
 }));
 
 // Mock id generation to be deterministic
@@ -34,6 +38,7 @@ vi.mock('../utils/id.js', () => ({
 
 // Now import after mocks are set up
 const { OrderMatcher } = await import('../worker/order-matcher.js');
+const { getL2Book } = await import('../utils/l2-cache.js');
 
 describe('OrderMatcher', () => {
   let eventBus: EventEmitter;
@@ -218,15 +223,20 @@ describe('OrderMatcher', () => {
       expect(fillEvents).toHaveLength(0);
     });
 
-    it('fills rested orders at the current mid price when L2 is unavailable', async () => {
+    it('keeps a rested order waiting when there is no order book', async () => {
       await seedUser('100000');
       await seedMidPrice(COIN, '49000');
       await createOpenOrder({ oid: 1, isBuy: true, sz: '1', limitPx: '50000' });
 
+      vi.mocked(getL2Book).mockResolvedValueOnce(null);
+      await matcher.matchAll();
+      expect(fillEvents).toHaveLength(0);
+
       await matcher.matchAll();
 
       expect(fillEvents).toHaveLength(1);
-      expect(fillEvents[0].fill.px).toBe('49000');
+      // As the resting side it gets its own price, not the better one.
+      expect(fillEvents[0].fill.px).toBe('50000');
     });
 
     it('matches multiple orders in one pass', async () => {

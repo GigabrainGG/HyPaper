@@ -5,7 +5,7 @@ description: How HyPaper computes realistic fill prices using VWAP
 
 ## Overview
 
-HyPaper doesn't fill orders at the mid price. It computes a **Volume-Weighted Average Price (VWAP)** by walking the real HyperLiquid L2 order book. This simulates realistic slippage based on order size and book depth.
+HyPaper fills orders only with size that is on the real HyperLiquid L2 book, at the **Volume-Weighted Average Price (VWAP)** of the levels it takes.
 
 ## How VWAP works
 
@@ -39,23 +39,28 @@ You always get a price equal to or better than your limit.
 
 ## Insufficient book depth
 
-If the order book doesn't have enough depth to fill the entire order, the remaining quantity is priced at the **worst available level** (clamped to the limit price).
+An order gets only the size on offer within its limit. What happens to the rest depends on the order:
 
-### Example: buying 10 BTC with only 6 BTC of depth
+| Order | Remainder |
+|-------|-----------|
+| IOC | Cancelled. `totalSz` in the response is the size that really filled |
+| GTC | Rests on the book under the same `oid` |
+| Triggered market TP/SL | Tries again on the next price updates |
 
-| Book | Priced at book levels |
-|------|----------------------|
-| 6 BTC filled from 3 levels | VWAP of those levels |
-| 4 BTC remaining | Priced at last level ($50,020), clamped to limit |
+HyperLiquid returns 20 levels per side, so size deeper than that does not count.
 
-## Fallback pricing
+Your own fills do not change the real book. HyPaper remembers what you took from a book snapshot, so splitting an order cannot trade the same size twice. The next snapshot starts fresh.
 
-If the L2 book is unavailable (network issues, cache miss), the order fills at the **mid price**. This is the conservative fallback — no slippage simulation.
+## No order book
 
-## L2 book cache
+Without a current book the order is not placed:
 
-To avoid hammering the HyperLiquid API, L2 books are cached for **2 seconds** with request deduplication. Concurrent fills for the same coin share a single book fetch.
+```json
+{ "error": "Order book unavailable, order not placed. asset=0" }
+```
 
-## Market orders (triggers)
+Resting and trigger orders wait for the next price update.
 
-Trigger orders with `isMarket: true` use the mid price as the base but still apply VWAP. There's no limit price clamping — the fill price reflects the actual book depth at the trigger moment.
+## Book age
+
+A taker order uses a book requested after the order arrived. Resting orders fill at their own price, so their book may be up to one second old.

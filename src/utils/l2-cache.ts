@@ -1,68 +1,59 @@
 import { config } from '../config.js';
 import { logger } from './logger.js';
+import type { HlL2Book } from '../types/hl.js';
 
-export interface L2Level {
-  px: string;
-  sz: string;
-  n: number;
-}
+const FETCH_TIMEOUT_MS = 5000;
 
-export interface HlL2Book {
-  coin: string;
-  levels: [L2Level[], L2Level[]]; // [bids, asks]
-  time: number;
-}
-
-interface CacheEntry {
+interface Snapshot {
   book: HlL2Book;
-  ts: number;
+  /** When the request was sent, so the book is at least this recent. */
+  requestedAt: number;
 }
 
-const CACHE_TTL_MS = 2000;
-const cache = new Map<string, CacheEntry>();
-const inflight = new Map<string, Promise<HlL2Book | null>>();
+const latest = new Map<string, Snapshot>();
+const inflight = new Map<string, Promise<void>>();
 
-async function fetchL2Book(coin: string): Promise<HlL2Book | null> {
+async function fetchL2Book(coin: string): Promise<void> {
+  const requestedAt = Date.now();
   try {
     const res = await fetch(`${config.HL_API_URL}/info`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ type: 'l2Book', coin }),
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
     if (!res.ok) {
       logger.warn({ coin, status: res.status }, 'L2 book fetch failed');
-      return null;
+      return;
     }
-    const data = (await res.json()) as { levels: [[{ px: string; sz: string; n: number }], [{ px: string; sz: string; n: number }]] };
-    return {
-      coin,
-      levels: data.levels as [L2Level[], L2Level[]],
-      time: Date.now(),
-    };
+    const data = (await res.json()) as HlL2Book | null;
+    if (!Array.isArray(data?.levels)) return;
+    latest.set(coin, { book: { coin, levels: data.levels, time: data.time }, requestedAt });
   } catch (err) {
     logger.warn({ err, coin }, 'L2 book fetch error');
-    return null;
   }
 }
 
-export async function getL2Book(coin: string): Promise<HlL2Book | null> {
-  const cached = cache.get(coin);
-  if (cached && Date.now() - cached.ts < CACHE_TTL_MS) {
-    return cached.book;
+/**
+ * The order book as of `notBefore` or later, or null if HL did not provide one.
+ *
+ * A taker order must pass the time it arrived: with an older book it could trade
+ * at prices that had already gone. At most one request per coin runs at a time.
+ */
+export async function getL2Book(coin: string, notBefore: number): Promise<HlL2Book | null> {
+  const isFresh = () => (latest.get(coin)?.requestedAt ?? -1) >= notBefore;
+
+  // A request already under way may have been sent too early to count.
+  if (!isFresh()) await inflight.get(coin);
+
+  if (!isFresh()) {
+    let request = inflight.get(coin);
+    if (!request) {
+      request = fetchL2Book(coin).finally(() => inflight.delete(coin));
+      inflight.set(coin, request);
+    }
+    await request;
   }
 
-  // Deduplicate concurrent fetches
-  const existing = inflight.get(coin);
-  if (existing) return existing;
-
-  const promise = fetchL2Book(coin).then((book) => {
-    inflight.delete(coin);
-    if (book) {
-      cache.set(coin, { book, ts: Date.now() });
-    }
-    return book;
-  });
-
-  inflight.set(coin, promise);
-  return promise;
+  return isFresh() ? latest.get(coin)!.book : null;
 }
